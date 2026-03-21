@@ -32,6 +32,9 @@ KOSPI 100 + NASDAQ 100 종목을 대상으로 기술적 지표 기반 매수 시
 - **신선도 감쇠**: 시그널 발생 시점에 따라 점수 자동 감쇠 (오늘 100% → 3일전 40%)
 - **복합 신호 보너스**: 거래량+MACD, RSI+스토캐스틱 등 동시 발생 시 가산점
 - **캐시**: OHLCV 데이터를 로컬 캐시하여 반복 실행 시 속도 향상 (3일 후 자동 삭제)
+- **병렬 수집**: ThreadPoolExecutor로 종목 데이터 병렬 수집 (KOSPI 5스레드, NASDAQ 10스레드)
+- **백테스트 리스크 지표**: 승률, 샤프 비율, MDD 자동 출력
+- **동적 종목 리스트**: pykrx 시가총액 상위 종목 자동 로드 (`--dynamic-list`)
 
 ## 설치
 
@@ -54,6 +57,7 @@ pip install -r requirements.txt
 - `ta` — 기술적 지표 라이브러리
 - `pandas`, `numpy` — 데이터 처리
 - `requests`, `beautifulsoup4` — 네이버 금융 기관/외인 데이터 스크래핑
+- `pytest` — 유닛 테스트 (개발용)
 
 ## 사용법
 
@@ -113,6 +117,26 @@ v3.0 보강 기법을 끄고 v2.0 기본 지표로만 실행:
 python screener.py --no-enhance
 ```
 
+### 상세 로그 (verbose)
+
+```bash
+python screener.py -v              # 또는 --verbose
+```
+
+### 동적 종목 리스트 (KOSPI)
+
+pykrx에서 시가총액 상위 종목을 실시간으로 가져옵니다 (실패 시 하드코딩 폴백):
+
+```bash
+python screener.py --market KOSPI --dynamic-list
+```
+
+### 유닛 테스트
+
+```bash
+python -m pytest test_indicators.py -v
+```
+
 ### 옵션 조합 예시
 
 ```bash
@@ -145,8 +169,11 @@ python screener.py --market NASDAQ --backtest 60 --no-enhance
 ## 프로젝트 구조
 
 ```
-├── screener.py            # 메인 CLI (데이터 수집, 스크리닝, 출력)
+├── screener.py            # 메인 CLI + 스크리닝 오케스트레이션
 ├── indicators.py          # 기술적 지표 계산 및 스코어링 엔진
+├── fetcher.py             # 데이터 수집 + 캐싱 + 시장 컨텍스트 + 배치
+├── formatter.py           # 콘솔 출력 + CSV + 백테스트 리스크 지표
+├── test_indicators.py     # 유닛 테스트 (pytest)
 ├── run_all_backtests.py   # v2 vs v3 전체 기간 백테스트 비교 스크립트
 └── requirements.txt       # Python 의존성
 ```
@@ -163,6 +190,8 @@ python screener.py --market NASDAQ --backtest 60 --no-enhance
 | `--no-cache` | off | 캐시 무시 |
 | `--backtest` | `0` | N거래일 전 시점 백테스팅 |
 | `--no-enhance` | off | v2.0 호환 모드 |
+| `-v`, `--verbose` | off | 상세 로그 출력 |
+| `--dynamic-list` | off | KOSPI 동적 종목 리스트 사용 |
 
 ## 면책 조항
 
