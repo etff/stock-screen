@@ -1,10 +1,12 @@
 """퀀트 주식 스크리너 v3.0 - 프로 애널리스트 기법 보강."""
 
 import argparse
+import json
 import logging
 import sys
 import time
 from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -47,6 +49,110 @@ from indicators import (
 )
 
 logger = logging.getLogger(__name__)
+RESULTS_DIR = Path(__file__).parent / ".cache"
+
+
+def _snapshot_path(market: str, enhance: bool) -> Path:
+    mode = "v3" if enhance else "v2"
+    return RESULTS_DIR / f"last_top10_{market}_{mode}.json"
+
+
+def _save_snapshot(results: list[dict], market: str, enhance: bool):
+    try:
+        RESULTS_DIR.mkdir(exist_ok=True)
+        payload = {
+            "saved_at": datetime.now().isoformat(),
+            "market": market,
+            "enhance": enhance,
+            "top": [
+                {
+                    "rank": i,
+                    "market": r.get("market"),
+                    "ticker": r.get("ticker"),
+                    "name": r.get("name"),
+                    "score": r.get("score"),
+                    "regime": r.get("regime"),
+                }
+                for i, r in enumerate(results[:10], 1)
+            ],
+        }
+        _snapshot_path(market, enhance).write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception as e:
+        logger.debug("스냅샷 저장 실패: %s", e)
+
+
+def _load_snapshot(market: str, enhance: bool) -> dict | None:
+    path = _snapshot_path(market, enhance)
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as e:
+        logger.debug("스냅샷 로드 실패: %s", e)
+        return None
+
+
+def _print_outlook_comment(results: list[dict], prev_snapshot: dict | None):
+    if not results:
+        return
+
+    top10 = results[:10]
+    regime_counts = {"BULL": 0, "RANGING": 0, "BEAR": 0}
+    kospi_cnt = 0
+    nasdaq_cnt = 0
+    defensive = {"PEP", "CMCSA", "AMGN", "ADP", "PAYX", "QCOM"}
+    defensive_cnt = 0
+
+    for r in top10:
+        regime = r.get("regime")
+        if regime in regime_counts:
+            regime_counts[regime] += 1
+        if r.get("market") == "KOSPI":
+            kospi_cnt += 1
+        if r.get("market") == "NASDAQ":
+            nasdaq_cnt += 1
+        if r.get("ticker") in defensive:
+            defensive_cnt += 1
+
+    print("\n[전망 코멘트]")
+    if regime_counts["BULL"] >= 6:
+        print("- 레짐상 BULL 비중이 높아 단기 모멘텀 우위 구간으로 보입니다.")
+    elif regime_counts["BEAR"] >= 5:
+        print("- BEAR 비중이 높아 보수적 대응(분할·리스크 관리) 우선이 유리해 보입니다.")
+    else:
+        print("- BULL/BEAR 혼재 구간으로, 지수 추종보다 선별 접근이 유리해 보입니다.")
+
+    if defensive_cnt >= 4:
+        print("- 상위권에 방어/퀄리티 성격 종목이 많아 변동성 경계 심리가 반영된 흐름입니다.")
+
+    print(f"- 상위10 시장 분포: KOSPI {kospi_cnt} / NASDAQ {nasdaq_cnt}")
+
+    if prev_snapshot and prev_snapshot.get("top"):
+        prev_map = {x.get("ticker"): x for x in prev_snapshot["top"]}
+        curr_tickers = [x.get("ticker") for x in top10]
+        prev_tickers = [x.get("ticker") for x in prev_snapshot["top"]]
+
+        new_in = [t for t in curr_tickers if t not in prev_map]
+        dropped = [t for t in prev_tickers if t not in curr_tickers]
+
+        rank_up = []
+        rank_down = []
+        for i, t in enumerate(curr_tickers, 1):
+            if t in prev_map:
+                prev_rank = int(prev_map[t].get("rank", i))
+                diff = prev_rank - i
+                if diff >= 2:
+                    rank_up.append(f"{t}(▲{diff})")
+                elif diff <= -2:
+                    rank_down.append(f"{t}(▼{abs(diff)})")
+
+        print("\n[전일 대비 변화]")
+        print(f"- 신규 진입: {', '.join(new_in[:5]) if new_in else '없음'}")
+        print(f"- 이탈: {', '.join(dropped[:5]) if dropped else '없음'}")
+        print(f"- 순위 상승(2칸↑): {', '.join(rank_up[:5]) if rank_up else '없음'}")
+        print(f"- 순위 하락(2칸↓): {', '.join(rank_down[:5]) if rank_down else '없음'}")
 
 
 # ──────────────────────────────────────────────
@@ -401,6 +507,7 @@ def main():
     print()
 
     # 스크리닝
+    prev_snapshot = _load_snapshot(args.market, enhance)
     all_results = []
 
     if args.market in ("KOSPI", "ALL"):
@@ -437,6 +544,8 @@ def main():
     elapsed = time.time() - start_time
     print(f"  총 소요 시간: {elapsed:.1f}초")
     print_results(all_results, detail=args.detail, enhance=enhance)
+    _print_outlook_comment(all_results, prev_snapshot)
+    _save_snapshot(all_results, args.market, enhance)
 
     if args.output:
         save_csv(all_results, args.output, enhance=enhance)
