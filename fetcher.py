@@ -75,22 +75,48 @@ _INDEX_CACHE: dict[str, pd.DataFrame] = {}
 
 
 def fetch_kospi_index_ohlcv(days: int = 300) -> pd.DataFrame | None:
-    """pykrx로 KOSPI 지수 OHLCV. 세션 내 1회 호출 후 캐시."""
+    """KOSPI 지수 OHLCV. pykrx 우선, 실패 시 yfinance(^KS11) 폴백."""
     cache_key = f"KOSPI_INDEX_{days}"
     if cache_key in _INDEX_CACHE:
         return _INDEX_CACHE[cache_key]
+
+    # 1) pykrx 우선
     try:
         from pykrx import stock
+
         end = datetime.today()
         start = end - timedelta(days=days)
         fmt = "%Y%m%d"
         df = stock.get_index_ohlcv(start.strftime(fmt), end.strftime(fmt), "1001")
-        if df.empty:
+        if df is not None and not df.empty:
+            _INDEX_CACHE[cache_key] = df
+            return df
+    except Exception as e:
+        logger.info("KOSPI 지수 데이터 수집 실패(pykrx) → yfinance 폴백: %s", e)
+
+    # 2) yfinance 폴백
+    try:
+        import yfinance as yf
+
+        idx = yf.Ticker("^KS11")
+        df = idx.history(period=f"{days}d")
+        if df is None or df.empty:
             return None
+
+        # 기존 로직 호환을 위해 pykrx 컬럼명 형태로 맞춤
+        rename_map = {
+            "Open": "시가",
+            "High": "고가",
+            "Low": "저가",
+            "Close": "종가",
+            "Volume": "거래량",
+        }
+        df = df.rename(columns=rename_map)
         _INDEX_CACHE[cache_key] = df
+        logger.info("KOSPI 지수 데이터 yfinance 폴백 사용(^KS11)")
         return df
-    except Exception:
-        logger.warning("KOSPI 지수 데이터 수집 실패")
+    except Exception as e:
+        logger.warning("KOSPI 지수 데이터 수집 실패(yfinance): %s", e)
         return None
 
 
@@ -381,21 +407,37 @@ def _get_index_trend_yf(symbol: str) -> str | None:
 
 
 def _get_kospi_trend() -> str | None:
-    """KOSPI 지수 추세 판단."""
+    """KOSPI 지수 추세 판단. pykrx 실패 시 yfinance(^KS11) 폴백."""
+    # 1) pykrx 우선
     try:
         from pykrx import stock
+
         end = datetime.today()
         start = end - timedelta(days=120)
         fmt = "%Y%m%d"
         df = stock.get_index_ohlcv(start.strftime(fmt), end.strftime(fmt), "1001")
-        if df.empty or len(df) < 60:
+        if df is not None and not df.empty and len(df) >= 60:
+            close = df["종가"] if "종가" in df.columns else df.iloc[:, 3]
+            ma20 = close.rolling(20).mean().iloc[-1]
+            ma60 = close.rolling(60).mean().iloc[-1]
+            return "상승" if ma20 > ma60 else "하락"
+    except Exception as e:
+        logger.info("KOSPI 추세 판단 실패(pykrx) → yfinance 폴백: %s", e)
+
+    # 2) yfinance 폴백
+    try:
+        import yfinance as yf
+
+        idx = yf.Ticker("^KS11")
+        hist = idx.history(period="120d")
+        if hist is None or len(hist) < 60:
             return None
-        close = df["종가"] if "종가" in df.columns else df.iloc[:, 3]
-        ma20 = close.rolling(20).mean().iloc[-1]
-        ma60 = close.rolling(60).mean().iloc[-1]
+        ma20 = hist["Close"].rolling(20).mean().iloc[-1]
+        ma60 = hist["Close"].rolling(60).mean().iloc[-1]
+        logger.info("KOSPI 추세 판단 yfinance 폴백 사용(^KS11)")
         return "상승" if ma20 > ma60 else "하락"
-    except Exception:
-        logger.warning("KOSPI 추세 판단 실패")
+    except Exception as e:
+        logger.warning("KOSPI 추세 판단 실패(yfinance): %s", e)
         return None
 
 
