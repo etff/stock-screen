@@ -47,6 +47,8 @@ from indicators import (
     compute_total_score,
     detect_regime,
 )
+from tv_adapter import get_tv_universe
+from fd_adapter import build_fd_commentary
 
 logger = logging.getLogger(__name__)
 RESULTS_DIR = Path(__file__).parent / ".cache"
@@ -92,6 +94,118 @@ def _load_snapshot(market: str, enhance: bool) -> dict | None:
     except Exception as e:
         logger.debug("스냅샷 로드 실패: %s", e)
         return None
+
+
+def _append_screen_history(results: list[dict], market: str, enhance: bool):
+    """Top10 결과를 일자별로 누적 저장 (검증용)."""
+    if not results:
+        return
+
+    path = RESULTS_DIR / "screen_history.csv"
+    today = datetime.now().strftime("%Y-%m-%d")
+    rows = []
+    for i, r in enumerate(results[:10], 1):
+        rows.append(
+            {
+                "date": today,
+                "rank": i,
+                "market_scope": market,
+                "mode": "v3" if enhance else "v2",
+                "market": r.get("market"),
+                "ticker": r.get("ticker"),
+                "name": r.get("name"),
+                "score": r.get("score"),
+                "regime": r.get("regime", ""),
+                "close": r.get("close"),
+            }
+        )
+
+    new_df = pd.DataFrame(rows)
+    if path.exists():
+        old_df = pd.read_csv(path)
+        old_df = old_df[
+            ~(
+                (old_df["date"] == today)
+                & (old_df["market_scope"] == market)
+                & (old_df["mode"] == ("v3" if enhance else "v2"))
+            )
+        ]
+        out = pd.concat([old_df, new_df], ignore_index=True)
+    else:
+        out = new_df
+
+    out.to_csv(path, index=False, encoding="utf-8-sig")
+
+
+def _print_validation_kpi(market: str, enhance: bool):
+    """누적 스크리닝 이력으로 간단 KPI 출력(가능한 데이터만)."""
+    path = RESULTS_DIR / "screen_history.csv"
+    if not path.exists():
+        return
+
+    try:
+        df = pd.read_csv(path)
+    except Exception:
+        return
+
+    if df.empty:
+        return
+
+    mode = "v3" if enhance else "v2"
+    df = df[(df["market_scope"] == market) & (df["mode"] == mode)].copy()
+    if len(df) < 20:
+        return
+
+    df["date"] = pd.to_datetime(df["date"], errors="coerce")
+    df = df.dropna(subset=["date", "close", "ticker", "score"]).copy()
+    if df.empty:
+        return
+
+    df = df.sort_values(["ticker", "date"])
+    df["next_close"] = df.groupby("ticker")["close"].shift(-1)
+    df["ret_next"] = (df["next_close"] - df["close"]) / df["close"] * 100
+    eval_df = df.dropna(subset=["ret_next"]).copy()
+    if len(eval_df) < 10:
+        return
+
+    win_rate = (eval_df["ret_next"] > 0).mean() * 100
+    avg_ret = eval_df["ret_next"].mean()
+    gross_profit = eval_df.loc[eval_df["ret_next"] > 0, "ret_next"].sum()
+    gross_loss = -eval_df.loc[eval_df["ret_next"] < 0, "ret_next"].sum()
+    pf = (gross_profit / gross_loss) if gross_loss > 0 else np.nan
+
+    def _score_bucket(s: float) -> str:
+        if s >= 90:
+            return "90+"
+        if s >= 80:
+            return "80-89"
+        if s >= 70:
+            return "70-79"
+        return "<70"
+
+    eval_df["score_bucket"] = eval_df["score"].apply(_score_bucket)
+    by_bucket = eval_df.groupby("score_bucket")["ret_next"].agg(["count", "mean"])
+    by_regime = eval_df.groupby("regime")["ret_next"].agg(["count", "mean"])
+
+    print("\n[검증 KPI - 누적(다음 출현일 기준)]")
+    print(
+        f"- 표본수: {len(eval_df)} | 승률: {win_rate:.1f}% | 평균수익: {avg_ret:+.2f}%"
+        + (f" | PF: {pf:.2f}" if not np.isnan(pf) else " | PF: N/A")
+    )
+
+    if not by_bucket.empty:
+        print("- 점수구간 평균수익:")
+        for bucket in ["90+", "80-89", "70-79", "<70"]:
+            if bucket in by_bucket.index:
+                row = by_bucket.loc[bucket]
+                print(f"  · {bucket}: {int(row['count'])}건, {row['mean']:+.2f}%")
+
+    if not by_regime.empty:
+        print("- 레짐별 평균수익:")
+        for regime in ["BULL", "RANGING", "BEAR"]:
+            if regime in by_regime.index:
+                row = by_regime.loc[regime]
+                print(f"  · {regime}: {int(row['count'])}건, {row['mean']:+.2f}%")
 
 
 def _print_outlook_comment(results: list[dict], prev_snapshot: dict | None):
@@ -256,19 +370,41 @@ def run_screening(
     market_adj: float = 1.0,
     enhance: bool = True,
     dynamic_list: bool = False,
+    source: str = "classic",
+    tv_limit: int = 120,
 ) -> list[dict]:
     """시장별 종목 스크리닝 (KOSPI/NASDAQ 통합)."""
     # 종목 리스트 및 fetch 설정
     if market == "KOSPI":
-        raw_stocks = get_kospi_stocks(dynamic=dynamic_list)
-        stocks = [(t, n) for t, n in raw_stocks]  # (ticker, name)
-        fetch_func = fetch_kospi_ohlcv
+        if source == "tv":
+            tv_stocks = get_tv_universe("KOSPI", limit=tv_limit)
+            if tv_stocks:
+                stocks = tv_stocks
+                print(f"  [KOSPI] TradingView 후보군 사용: {len(stocks)}개")
+            else:
+                print("  [KOSPI] TradingView 후보군 조회 실패/부족 → 기존 리스트 폴백")
+                stocks = get_kospi_stocks(dynamic=dynamic_list)
+        else:
+            stocks = get_kospi_stocks(dynamic=dynamic_list)
+
+        stocks = [(t, n) for t, n in stocks]  # (ticker, name)
         batch_func = fetch_kospi_ohlcv_batch
         index_fetcher = fetch_kospi_index_ohlcv
     else:
-        raw_tickers = get_nasdaq_stocks()
-        stocks = [(t, t) for t in raw_tickers]  # (ticker, ticker as name)
-        fetch_func = fetch_nasdaq_ohlcv
+        if source == "tv":
+            tv_stocks = get_tv_universe("NASDAQ", limit=tv_limit)
+            if tv_stocks:
+                stocks = tv_stocks
+                print(f"  [NASDAQ] TradingView 후보군 사용: {len(stocks)}개")
+            else:
+                print("  [NASDAQ] TradingView 후보군 조회 실패/부족 → 기존 리스트 폴백")
+                raw_tickers = get_nasdaq_stocks()
+                stocks = [(t, t) for t in raw_tickers]
+        else:
+            raw_tickers = get_nasdaq_stocks()
+            stocks = [(t, t) for t in raw_tickers]
+
+        stocks = [(t, n) for t, n in stocks]  # (ticker, name)
         batch_func = fetch_nasdaq_ohlcv_batch
         index_fetcher = fetch_nasdaq_index_ohlcv
 
@@ -452,6 +588,8 @@ def main():
     parser.add_argument("--no-enhance", action="store_true", help="v2.0 호환 모드 (A/B 비교용)")
     parser.add_argument("-v", "--verbose", action="store_true", help="상세 로그 출력")
     parser.add_argument("--dynamic-list", action="store_true", help="동적 종목 리스트 사용 (KOSPI)")
+    parser.add_argument("--source", choices=["classic", "tv"], default="classic", help="종목 유니버스 소스 (classic|tv)")
+    parser.add_argument("--tv-limit", type=int, default=120, help="TradingView 후보군 최대 개수")
     args = parser.parse_args()
 
     # 로깅 설정
@@ -476,6 +614,8 @@ def main():
         print(f"  백테스팅: {args.backtest}거래일 전")
     if args.dynamic_list:
         print("  동적 종목 리스트 사용")
+    if args.source == "tv":
+        print(f"  유니버스 소스: TradingView (limit={args.tv_limit})")
     print("=" * 60)
 
     cleanup_old_cache()
@@ -521,6 +661,8 @@ def main():
                 market_adj=adj,
                 enhance=enhance,
                 dynamic_list=args.dynamic_list,
+                source=args.source,
+                tv_limit=args.tv_limit,
             )
         )
 
@@ -534,6 +676,8 @@ def main():
                 use_cache=use_cache,
                 market_adj=adj,
                 enhance=enhance,
+                source=args.source,
+                tv_limit=args.tv_limit,
             )
         )
 
@@ -544,7 +688,16 @@ def main():
     elapsed = time.time() - start_time
     print(f"  총 소요 시간: {elapsed:.1f}초")
     print_results(all_results, detail=args.detail, enhance=enhance)
+
+    fd_lines = build_fd_commentary(all_results, max_items=3)
+    if fd_lines:
+        print("\n[재무/뉴스 보조코멘트]")
+        for line in fd_lines:
+            print(line)
+
     _print_outlook_comment(all_results, prev_snapshot)
+    _append_screen_history(all_results, args.market, enhance)
+    _print_validation_kpi(args.market, enhance)
     _save_snapshot(all_results, args.market, enhance)
 
     if args.output:
